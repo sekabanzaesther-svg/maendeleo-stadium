@@ -1,0 +1,130 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 0. Default deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Helpers ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isEmailVerified() {
+      return request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function getUserData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && getUserData().role == 'admin';
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // --- User Profile Rules ---
+    match /users/{userId} {
+      allow get: if isSignedIn();
+      allow list: if isAdmin();
+      allow create: if isSignedIn() && isOwner(userId) && 
+                      incoming().role == 'user' && 
+                      incoming().keys().hasAll(['uid', 'email', 'role']) && 
+                      incoming().uid == request.auth.uid;
+      allow update: if isSignedIn() && (
+        isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL']) ||
+        isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['role'])
+      );
+    }
+
+    // --- Booking Rules ---
+    function isValidBooking(data) {
+      return data.userId is string && 
+             data.pitchName is string && data.pitchName.size() <= 100 &&
+             data.date is string &&
+             data.time is string &&
+             data.amount is number &&
+             data.paymentStatus in ['unpaid', 'pending_verification', 'paid'] &&
+             data.status in ['pending', 'approved', 'rejected', 'rescheduled', 'cancelled'];
+    }
+
+    match /bookings/{bookingId} {
+      allow read: if true; 
+      
+      allow create: if isSignedIn() && 
+                      incoming().userId == request.auth.uid &&
+                      incoming().status == 'pending' &&
+                      incoming().paymentStatus == 'unpaid' &&
+                      isValidBooking(incoming());
+      
+      allow update: if isSignedIn() && (
+        // User can cancel or update notes on their own pending booking
+        (isOwner(existing().userId) && (
+          // General updates when pending, including cancelling
+          (existing().status == 'pending' && 
+           incoming().diff(existing()).affectedKeys().hasOnly(['date', 'time', 'pitchName', 'status']) &&
+           (incoming().status == 'cancelled' || incoming().status == existing().status)) ||
+          // Submitting payment receipt
+          (incoming().diff(existing()).affectedKeys().hasOnly(['receiptUrl', 'paymentStatus']) && 
+           incoming().paymentStatus == 'pending_verification')
+        )) ||
+        // Admin can change status, notes, and verify payment
+        (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'adminNotes', 'updatedAt', 'paymentStatus']))
+      );
+
+      allow delete: if isAdmin();
+    }
+
+    // --- Support Ticket Rules ---
+    function isValidTicket(data) {
+      return data.userId is string && 
+             data.userName is string && data.userName.size() <= 100 &&
+             data.status in ['active', 'resolved'];
+    }
+
+    match /support_tickets/{ticketId} {
+      allow read: if isSignedIn() && (isAdmin() || isOwner(existing().userId));
+      
+      allow create: if isSignedIn() && 
+                      incoming().userId == request.auth.uid &&
+                      incoming().status == 'active' &&
+                      isValidTicket(incoming());
+      
+      allow update: if isSignedIn() && (
+        isAdmin() || 
+        (isOwner(existing().userId) && 
+         incoming().diff(existing()).affectedKeys().hasOnly(['updatedAt', 'lastMessage', 'status']))
+      );
+    }
+
+    match /support_tickets/{ticketId}/messages/{messageId} {
+      allow read: if isSignedIn() && (
+        isAdmin() || 
+        isOwner(get(/databases/$(database)/documents/support_tickets/$(ticketId)).data.userId)
+      );
+      
+      allow create: if isSignedIn() && (
+        isAdmin() || 
+        (isOwner(get(/databases/$(database)/documents/support_tickets/$(ticketId)).data.userId) && 
+         incoming().senderId == request.auth.uid &&
+         incoming().isAdmin == false)
+      );
+    }
+  }
+}
